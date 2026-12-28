@@ -30,7 +30,6 @@ main{height:calc(100% - 64px);display:flex}
 .stat{display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid #30414d;font-size:12px}
 .stat span{color:#aab8c4}
 label{font-size:12px}
-input[type=range]{width:100%;margin:12px 0}
 .layer-item{padding:9px 0;border-bottom:1px solid #30414d;font-size:12px}
 .layer-head{display:flex;align-items:center;gap:7px}
 .layer-head span{flex:1;overflow-wrap:anywhere}
@@ -72,14 +71,6 @@ main{height:calc(100% - 58px)}
 <button id="resetMap" class="secondary full">回到羽田机场</button>
 </section>
 <section class="card">
-<h2>坐标校准</h2>
-<p class="muted">点位暂按局部米制坐标近似换算。旋转角度可用于初步对齐；坐标轴和比例尚未验证。</p>
-<label for="rotation">旋转修正：<strong id="rotationValue">0°</strong></label>
-<input id="rotation" type="range" min="-180" max="180" value="0" step="0.5">
-<div class="button-row"><button id="rotationMinus" class="secondary">−1°</button><button id="rotationPlus" class="secondary">+1°</button><button id="rotationReset" class="secondary">归零</button></div>
-<p class="hint">精确定位需用已知跑道端点或航点对照真实地图校准。</p>
-</section>
-<section class="card">
 <h2>图层</h2>
 <div id="layerList" class="layer-list"><p class="muted">尚未载入文件。</p></div>
 </section>
@@ -99,7 +90,8 @@ function parseDMS(s){
   var m = s.match(/(-?\d+)\s*:\s*(\d+)\s*:\s*([\d.]+)/);
   if(!m) return Number(s);
   var sign = Number(m[1]) < 0 ? -1 : 1;
-  return sign * (Math.abs(Number(m[1])) + Number(m[2])/60 + Number(m[3])/3600);
+  var total = Math.abs(Number(m[1])) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+  return sign * total / 3600;
 }
 
 function parseARD(text, filename){
@@ -149,8 +141,16 @@ function parseARD(text, filename){
   var origin = { lng: parseDMS(header.x), lat: parseDMS(header.z) };
   if(!Number.isFinite(origin.lng) || !Number.isFinite(origin.lat)) origin = null;
 
-  var name = header.display || header.name || filename;
-  var isRunway = (option.mode || "").toUpperCase() === "RUNWAY" || /^RWY/i.test(header.name || "");
+  var rawName = header.name || "";
+  var display = header.display || "";
+  var name = display || rawName || filename;
+  var isRunway = (option.mode || "").toUpperCase() === "RUNWAY" || /^RWY/i.test(rawName);
+
+  var kind = "other";
+  if(/^(AR|AP)/i.test(rawName) || /^(AR|AP)/i.test(display)) kind = "arrival";
+  else if(/^(D1|DP)/i.test(rawName) || /^(D1|DP)/i.test(display)) kind = "departure";
+  else if(/^GA/i.test(rawName) || /^GA/i.test(display)) kind = "goaround";
+  else if(isRunway) kind = "runway";
 
   return {
     filename: filename,
@@ -160,7 +160,8 @@ function parseARD(text, filename){
     radar: radar,
     points: points,
     origin: origin,
-    isRunway: isRunway
+    isRunway: isRunway,
+    kind: kind
   };
 }
 
@@ -176,7 +177,7 @@ L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/
   attribution: 'Tiles © <a href="https://www.esri.com/">Esri</a> — Sources: Esri, Maxar, Earthstar Geographics, and the GIS User Community'
 }).addTo(map);
 
-var layers = [], rotation = 0;
+var layers = [];
 
 function initialView(){
   var bounds = L.latLng(HND.lat, HND.lng).toBounds(INITIAL * 2);
@@ -184,7 +185,6 @@ function initialView(){
 }
 initialView();
 
-/* 参考圆：等视野初始化后再添加 */
 L.circle([HND.lat, HND.lng], { radius: LIMIT, color: "#ffcc66", weight: 2, dashArray: "7 7", fill: false, interactive: false }).addTo(map);
 L.circle([HND.lat, HND.lng], { radius: INITIAL, color: "#58b8ff", weight: 1, dashArray: "4 6", fill: false, interactive: false }).addTo(map);
 
@@ -206,10 +206,9 @@ map.on("moveend", function(){
 
 function ll(p, o){
   o = o || HND;
-  var r = rotation * Math.PI / 180;
-  var e = p.x * Math.cos(r) + p.z * Math.sin(r);
-  var n = -p.x * Math.sin(r) + p.z * Math.cos(r);
-  return [o.lat + n / 111320, o.lng + e / (111320 * Math.cos(o.lat * Math.PI / 180))];
+  var lat = o.lat + p.z / 111320;
+  var lng = o.lng + p.x / (111320 * Math.cos(o.lat * Math.PI / 180));
+  return [lat, lng];
 }
 
 function esc(s){
@@ -218,14 +217,23 @@ function esc(s){
   });
 }
 
+var COLORS = {
+  arrival:   { line: "#ffd166", fill: "#ffe29a", label: "进场" },
+  departure: { line: "#4ade80", fill: "#a7f3c4", label: "离场" },
+  goaround:  { line: "#ef4444", fill: "#fca5a5", label: "复飞" },
+  runway:    { line: "#ffb347", fill: "#ffb347", label: "跑道" },
+  other:     { line: "#38d6c5", fill: "#7ee7dc", label: "航路" }
+};
+
 function draw(parsed){
   var g = L.featureGroup();
   var origin = parsed.origin || HND;
   var coords = parsed.points.map(function(p){ return ll(p, origin); });
+  var c = COLORS[parsed.kind] || COLORS.other;
 
   if(coords.length > 1){
     L.polyline(coords, {
-      color: parsed.isRunway ? "#ffb347" : "#38d6c5",
+      color: c.line,
       weight: parsed.isRunway ? 5 : 3,
       dashArray: parsed.isRunway ? null : "8 5"
     }).addTo(g);
@@ -234,7 +242,7 @@ function draw(parsed){
   parsed.points.forEach(function(p, i){
     var m = L.circleMarker(coords[i], {
       radius: 6, color: "#10212a", weight: 1,
-      fillColor: parsed.isRunway ? "#ffb347" : "#7ee7dc", fillOpacity: 1
+      fillColor: c.fill, fillOpacity: 1
     }).addTo(g);
     m.bindPopup(
       "<b>" + esc(p.name) + "</b><br>" +
@@ -276,7 +284,8 @@ function refresh(){
 
     var meta = document.createElement("div");
     meta.className = "layer-meta";
-    meta.textContent = (it.parsed.isRunway ? "跑道" : "航路") + " · " + it.parsed.points.length + " 点 · " + it.parsed.filename;
+    var label = (COLORS[it.parsed.kind] || COLORS.other).label;
+    meta.textContent = label + " · " + it.parsed.points.length + " 点 · " + it.parsed.filename;
     row.append(meta);
 
     var actions = document.createElement("div");
@@ -351,6 +360,36 @@ areaaltft=7000
 2658.22,1600.20,28546.50,0,SACHS
 -4230.43,1371.60,29761.83,0,SANDY@D@J`;
 
+var departure = `[HEADER]
+name=DP_HOKUTO_6_DEP_RWY19L
+display=HOKUTO_6_Departure
+x=141:41:32
+z=42:46:30
+count=11
+[POINT]
+518.24,609.60,-2882.75,0,
+959.22,914.40,-6307.30,0,
+3737.27,1039.60,-11480.68,0,
+7149.19,1129.73,-13976.77,0,
+10201.44,1195.18,-14305.60,0,
+13922.87,1277.59,-13261.93,0,
+16108.04,1347.53,-10815.09,0,
+16509.38,1414.48,-7700.90,0,
+15041.17,1524.00,-2778.29,0,
+6312.87,2133.60,26486.05,0,
+24.29,3352.80,47592.38,0,KURIS@D`;
+
+var goaround = `[HEADER]
+name=GA_RWY16L
+display=GA_RWY16L
+x=139:46:52
+z=35:33:12
+count=3
+[POINT]
+0,300,0
+2000,600,3000
+0,900,6000`;
+
 var runway = `[HEADER]
 name=RWY16L
 x=139:46:52.000
@@ -367,7 +406,9 @@ slide=450
 2201.55,6.39992,-1567.85`;
 
 $("loadExamples").onclick = function(){
-  add(parseARD(arrival, "示例_GODIN_L_ARR.ard"));
+  add(parseARD(arrival, "示例_AR_GODIN_L_ARR.ard"));
+  add(parseARD(departure, "示例_DP_HOKUTO_6_DEP_RWY19L.ard"));
+  add(parseARD(goaround, "示例_GA_RWY16L.ard"));
   add(parseARD(runway, "示例_RWY16L.ard"));
 };
 
@@ -378,26 +419,6 @@ $("clearAll").onclick = function(){
 };
 
 $("resetMap").onclick = initialView;
-
-function rebuild(){
-  layers.forEach(function(x){ map.removeLayer(x.group); });
-  layers = layers.map(function(x){
-    return { parsed: x.parsed, group: draw(x.parsed) };
-  });
-  refresh();
-}
-
-function setRot(v){
-  rotation = Math.max(-180, Math.min(180, v));
-  $("rotation").value = rotation;
-  $("rotationValue").textContent = rotation.toFixed(1) + "°";
-  rebuild();
-}
-
-$("rotation").oninput = function(e){ setRot(Number(e.target.value)); };
-$("rotationMinus").onclick = function(){ setRot(rotation - 1); };
-$("rotationPlus").onclick  = function(){ setRot(rotation + 1); };
-$("rotationReset").onclick = function(){ setRot(0); };
 
 $("panelToggle").onclick = function(){
   $("sidebar").classList.toggle("hidden");
